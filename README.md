@@ -8,3 +8,7 @@ When passed a filename the viewer will try to display the given file. If the cor
 Use Arrow left/right to cycle through all images in the opened directory.
 
 ESC to quit.
+
+## Building
+Navigate to `viewer` directory and run `odin build .`
+Requires `sdl3` and `sdl3_image` libraries
