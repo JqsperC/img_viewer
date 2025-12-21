@@ -6,18 +6,24 @@ import "vendor:sdl3/image"
 import "core:log"
 import "core:fmt"
 import "core:path/filepath"
+import "core:c"
 import "core:strings"
+import "base:runtime"
 
-WINDOW_WIDTH  :: 1200
-WINDOW_HEIGHT :: 900
-WINDOW_TITLE  :: "Image Viewer"
-WINDOW_FLAGS  :: sdl3.WindowFlags{.RESIZABLE}
+WINDOW_WIDTH           :: 1200
+WINDOW_HEIGHT          :: 900
+WINDOW_TITLE           :: "Image Viewer"
+WINDOW_FLAGS           :: sdl3.WindowFlags{.RESIZABLE}
 
-ZOOM_MULTIPLIER :: 1.08
-ZOOM_MOVE_PIXEL_AMOUNT :: 250
+ZOOM_MULTIPLIER        :: 1.08
+ZOOM_MOVE_PIXEL_AMOUNT :: 100
+ZOOM_MOVE_PERCENT      :: 10
 
-ZOOM_ANIMATION_RATE :: 0.0006
-MOVE_ANIMATION_RATE :: 0.0005
+ZOOM_THRESHOLD_X       :: 0.15
+ZOOM_THRESHOLD_Y       :: 0.15
+
+ZOOM_ANIMATION_RATE    :: 0.0015
+MOVE_ANIMATION_RATE    :: 0.002
 
 
 CTX :: struct
@@ -28,6 +34,15 @@ CTX :: struct
 }
 
 ctx : CTX
+file_selected: bool = false
+
+loaded_file :: struct
+{
+    loaded: bool,
+    is_image: bool,
+    file: string,
+    texture: ^sdl3.Texture,
+}
 
 init_sdl :: proc() -> (ok: bool)
 {
@@ -62,7 +77,7 @@ init_sdl :: proc() -> (ok: bool)
     return true
 }
 
-load_image :: proc(file: string) -> ^sdl3.Texture
+load_image_as_texture :: proc(file: string) -> ^sdl3.Texture
 {
     stream  := sdl3.IOFromFile(fmt.ctprintf("%s", file), "r")
     surface := image.Load_IO(stream, true)
@@ -80,34 +95,50 @@ list_directory :: proc(dir: string) -> [dynamic]string
     defer os2.read_directory_iterator_destroy(&it)
     for info in os2.read_directory_iterator(&it)
     {
-        if strings.has_suffix(info.name, ".png") || strings.has_suffix(info.name, ".jpeg") || strings.has_suffix(info.name, ".jpg")
-        {
             buffer := make([]u8, len(info.fullpath))
-            copy(buffer[:], info.fullpath)
+            copy(buffer[:], info.fullpath[:])
             append(&file_list, string(buffer))
-        }
     }
     return file_list
+}
+
+FileDialogCallback : sdl3.DialogFileCallback = proc "c" (userdata: rawptr, files: [^]cstring, filter: c.int)
+{
+    a := cast(^string)userdata
+    if files == nil
+    {
+        os2.exit(1)
+    }
+    context = runtime.default_context()
+    a^ = strings.clone_from_cstring(files[0])
+    file_selected = true
 }
 
 main :: proc ()
 {
     context.logger = log.create_console_logger()
 
-    if len(os2.args) < 2
-    {
-        fmt.println("usage: ", os2.args[0], "<dir>")
-        os2.exit(1)
-    }
+    file: string
 
     ok := init_sdl()
     if !ok
     {
         os2.exit(1)
     }
-    running : bool = true
 
-    file := os2.args[1]
+    image_filter : []sdl3.DialogFileFilter = {{name="Images", pattern="png;jpg;jpeg;webp"}}
+    if len(os2.args) < 2
+    {
+        sdl3.ShowOpenFileDialog(FileDialogCallback, &file, ctx.window, raw_data(image_filter), 1, nil, false)
+        for !file_selected
+        {
+            sdl3.PumpEvents()
+        }
+    } else
+    {
+        file = os2.args[1]
+    }
+
     dir  :  string
 
     if !os2.is_dir(file)
@@ -118,29 +149,47 @@ main :: proc ()
         dir = file
     }
 
-    image_files  := list_directory(dir)
-    current_image_idx : int = 0
+    files  := list_directory(dir)
+    images := make([]loaded_file, len(files))
+    current_image_idx : int = -1
 
-    if !os2.is_dir(file)
+    for filename, i in files
     {
-        for image, i in image_files
+        images[i].file = filename
+        if filepath.base(filename) == filepath.base(file)
         {
-            if filepath.base(image) == filepath.base(file)
+            texture := load_image_as_texture(filename)
+            if texture != nil
             {
                 current_image_idx = i
+                images[current_image_idx].is_image = true
+                images[current_image_idx].loaded   = true
+                images[current_image_idx].texture  = texture
             }
         }
     }
-
-    if len(image_files) <= 0
+    if current_image_idx == -1
+    {
+        for image, i in images
+        {
+            texture := load_image_as_texture(image.file)
+            if texture != nil
+            {
+                current_image_idx = i
+                images[current_image_idx].is_image = true
+                images[current_image_idx].loaded   = true
+                images[current_image_idx].texture  = texture
+            }
+        }
+    }
+    
+    if current_image_idx == -1
     {
         fmt.println("directory contains no images")
         os2.exit(1)
     }
 
-    current_image_texture := load_image(image_files[current_image_idx])
-    image_texture_cache   := make([]^sdl3.Texture, len(image_files))
-    image_texture_cache[current_image_idx] = current_image_texture
+    current_image_texture := images[current_image_idx].texture
 
     zoom_center_x_target : f32 = WINDOW_WIDTH  / 2
     zoom_center_y_target : f32 = WINDOW_HEIGHT / 2
@@ -154,28 +203,60 @@ main :: proc ()
 
     mouse_x: f32 
     mouse_y: f32
-    drag_x, drag_y : f32
+    drag_x : f32
+    drag_y : f32
     mouse_down: bool = false
 
-    mouse_rel_x, mouse_rel_y: f32
+    mouse_rel_x: f32
+    mouse_rel_y: f32
+
+    running : bool = true
     for running
     {
         left_idx, right_idx := current_image_idx - 1, current_image_idx + 1
         if left_idx < 0
         {
-            left_idx = len(image_texture_cache) - 1 
+            left_idx = len(images) - 1 
         }
-        if right_idx >= len(image_texture_cache)
+        if right_idx >= len(images)
         {
             right_idx = 0
         }
-        if image_texture_cache[left_idx] == nil
+
+        for !(images[left_idx].is_image && images[left_idx].loaded)
         {
-            image_texture_cache[left_idx] = load_image(image_files[left_idx])
+            images[left_idx].texture = load_image_as_texture(images[left_idx].file)
+            images[left_idx].loaded = true
+            if images[left_idx].texture == nil
+            {
+                images[left_idx].is_image = false
+                left_idx -= 1
+            }
+            else
+            {
+                images[left_idx].is_image = true
+            }
+            if left_idx < 0
+            {
+                left_idx = len(images) - 1 
+            }
         }
-        if image_texture_cache[right_idx] == nil
+        for !(images[right_idx].is_image && images[right_idx].loaded)
         {
-            image_texture_cache[right_idx] = load_image(image_files[right_idx])
+            images[right_idx].texture = load_image_as_texture(images[right_idx].file)
+            images[right_idx].loaded = true
+            if images[right_idx].texture == nil
+            {
+                images[right_idx].is_image = false
+                right_idx += 1
+            } else
+            {
+                images[right_idx].is_image = true
+            }
+            if right_idx >= len(images)
+            {
+                right_idx = 0
+            }
         }
 
         change_image : bool = false
@@ -198,12 +279,37 @@ main :: proc ()
             {
                 change_image = true
                 current_image_idx += 1
+                if current_image_idx >= len(images)
+                {
+                    current_image_idx = 0
+                }
+
+                for !images[current_image_idx].is_image
+                {
+                    current_image_idx += 1
+                    if current_image_idx >= len(images)
+                    {
+                        current_image_idx = 0
+                    }
+                }
             }
 
             if event.type == .KEY_UP && event.key.key == sdl3.K_LEFT
             {
-                change_image = true
                 current_image_idx -= 1
+                if current_image_idx < 0
+                {
+                    current_image_idx = len(images) - 1
+                }
+                change_image = true
+                for !images[current_image_idx].is_image
+                {
+                    current_image_idx -= 1
+                    if current_image_idx < 0
+                    {
+                        current_image_idx = len(images) - 1
+                    }
+                }
             }
             if event.type == .MOUSE_WHEEL
             {
@@ -216,10 +322,21 @@ main :: proc ()
                     {
                         window_x_rel := window_x / window_rect.w - 0.5
                         window_y_rel := window_y / window_rect.h - 0.5
-                        move_x := 2 * window_x_rel * ZOOM_MOVE_PIXEL_AMOUNT / zoom_factor_animate
-                        move_y := 2 * window_y_rel * ZOOM_MOVE_PIXEL_AMOUNT / zoom_factor_animate
-                        zoom_center_x_target += move_x
-                        zoom_center_y_target += move_y
+                        zoom_pixel_move_x := window_rect.w / (zoom_factor_target * zoom_factor_target)
+                        zoom_pixel_move_y := window_rect.h / (zoom_factor_target * zoom_factor_target)
+
+                        zoom_center_move_x : f32 = 0
+                        zoom_center_move_y : f32 = 0
+                        if window_x_rel > ZOOM_THRESHOLD_X || window_x_rel < -ZOOM_THRESHOLD_X 
+                        {
+                            zoom_center_move_x = window_x_rel * zoom_pixel_move_x 
+                        }
+                        if window_y_rel >  ZOOM_THRESHOLD_Y || window_y_rel < -ZOOM_THRESHOLD_Y
+                        {
+                            zoom_center_move_y = zoom_pixel_move_y * window_y_rel  
+                        }
+                        zoom_center_x_target += zoom_center_move_x
+                        zoom_center_y_target += zoom_center_move_y
                         zoom_factor_target = min(20, zoom_factor_target * ZOOM_MULTIPLIER)
                     }
                 }
@@ -265,27 +382,16 @@ main :: proc ()
             }
         }
 
-
-        for current_image_idx < 0
-        {
-            current_image_idx +=  len(image_files)
-        }
-        for current_image_idx >= len(image_files)
-        {
-            current_image_idx -= len(image_files)
-        }
-
         if (change_image)
         {
             zoom_factor_target  = 1
             zoom_factor_animate = zoom_factor_target
-            if image_texture_cache[current_image_idx] == nil
+            if images[current_image_idx].texture == nil
             {
-                current_image_texture = load_image(image_files[current_image_idx])
-                image_texture_cache[current_image_idx] = current_image_texture
+                panic("trying to display non image file")
             } else
             {
-                current_image_texture = image_texture_cache[current_image_idx]
+                current_image_texture = images[current_image_idx].texture
             }
         }
 
@@ -349,15 +455,15 @@ main :: proc ()
         sdl3.RenderPresent(ctx.renderer)
     }
 
-    for texture in image_texture_cache
+    for image in images
     {
-        sdl3.DestroyTexture(texture)
+        sdl3.DestroyTexture(image.texture)
     }
-    for file in image_files
+    for file in files
     {
         delete(file)
     }
-    delete(image_files)
-    delete(image_texture_cache)
+    delete(files)
+    delete(images)
 }
 
