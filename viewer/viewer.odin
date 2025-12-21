@@ -10,6 +10,8 @@ import "core:c"
 import "core:strings"
 import "base:runtime"
 
+REFRESH_HZ             :: 60.0
+
 WINDOW_WIDTH           :: 1200
 WINDOW_HEIGHT          :: 900
 WINDOW_TITLE           :: "Image Viewer"
@@ -22,8 +24,8 @@ ZOOM_MOVE_PERCENT      :: 10
 ZOOM_THRESHOLD_X       :: 0.15
 ZOOM_THRESHOLD_Y       :: 0.15
 
-ZOOM_ANIMATION_RATE    :: 0.0015
-MOVE_ANIMATION_RATE    :: 0.002
+ZOOM_ANIMATION_RATE    :: 0.1
+MOVE_ANIMATION_RATE    :: 0.1
 
 
 CTX :: struct
@@ -42,6 +44,11 @@ loaded_file :: struct
     is_image: bool,
     file: string,
     texture: ^sdl3.Texture,
+}
+
+SDLGetSecondsBetween :: proc(a: u64, b: u64) -> f32
+{
+    return f32(b - a) / f32(sdl3.GetPerformanceFrequency())
 }
 
 init_sdl :: proc() -> (ok: bool)
@@ -125,7 +132,6 @@ main :: proc ()
     {
         os2.exit(1)
     }
-
     image_filter : []sdl3.DialogFileFilter = {{name="Images", pattern="png;jpg;jpeg;webp"}}
     if len(os2.args) < 2
     {
@@ -139,17 +145,18 @@ main :: proc ()
         file = os2.args[1]
     }
 
-    dir  :  string
+    directory: string
 
     if !os2.is_dir(file)
     {
-        dir = filepath.dir(file)
+        directory = filepath.dir(file)
     } else
     {
-        dir = file
+        directory = file
     }
 
-    files  := list_directory(dir)
+    files  := list_directory(directory)
+
     images := make([]loaded_file, len(files))
     current_image_idx : int = -1
 
@@ -168,6 +175,7 @@ main :: proc ()
             }
         }
     }
+
     if current_image_idx == -1
     {
         for image, i in images
@@ -179,6 +187,7 @@ main :: proc ()
                 images[current_image_idx].is_image = true
                 images[current_image_idx].loaded   = true
                 images[current_image_idx].texture  = texture
+                break
             }
         }
     }
@@ -191,12 +200,22 @@ main :: proc ()
 
     current_image_texture := images[current_image_idx].texture
 
-    zoom_center_x_target : f32 = WINDOW_WIDTH  / 2
-    zoom_center_y_target : f32 = WINDOW_HEIGHT / 2
-    zoom_center_x_animate: f32 = zoom_center_x_target
-    zoom_center_y_animate: f32 = zoom_center_y_target
-    zoom_factor_target   : f32 = 1
-    zoom_factor_animate  : f32 = 1
+    Zoom :: struct
+    {
+        center_x_target : f32,
+        center_y_target : f32,
+        center_x_animate: f32,
+        center_y_animate: f32,
+        factor_target   : f32,
+        factor_animate  : f32,
+    }
+    zoom : Zoom
+    zoom.center_x_target = WINDOW_WIDTH  / 2
+    zoom.center_y_target = WINDOW_HEIGHT / 2
+    zoom.center_x_animate= zoom.center_x_target
+    zoom.center_y_animate= zoom.center_y_target
+    zoom.factor_target   = 1
+    zoom.factor_animate  = 1
 
     window_rect: sdl3.FRect
     zoom_rect: sdl3.FRect
@@ -211,54 +230,11 @@ main :: proc ()
     mouse_rel_y: f32
 
     running : bool = true
+
+    seconds_per_frame: f32 = 1.0/REFRESH_HZ
+    last_counter : u64 = sdl3.GetPerformanceCounter()
     for running
     {
-        left_idx, right_idx := current_image_idx - 1, current_image_idx + 1
-        if left_idx < 0
-        {
-            left_idx = len(images) - 1 
-        }
-        if right_idx >= len(images)
-        {
-            right_idx = 0
-        }
-
-        for !(images[left_idx].is_image && images[left_idx].loaded)
-        {
-            images[left_idx].texture = load_image_as_texture(images[left_idx].file)
-            images[left_idx].loaded = true
-            if images[left_idx].texture == nil
-            {
-                images[left_idx].is_image = false
-                left_idx -= 1
-            }
-            else
-            {
-                images[left_idx].is_image = true
-            }
-            if left_idx < 0
-            {
-                left_idx = len(images) - 1 
-            }
-        }
-        for !(images[right_idx].is_image && images[right_idx].loaded)
-        {
-            images[right_idx].texture = load_image_as_texture(images[right_idx].file)
-            images[right_idx].loaded = true
-            if images[right_idx].texture == nil
-            {
-                images[right_idx].is_image = false
-                right_idx += 1
-            } else
-            {
-                images[right_idx].is_image = true
-            }
-            if right_idx >= len(images)
-            {
-                right_idx = 0
-            }
-        }
-
         change_image : bool = false
         event : sdl3.Event
         drag_x = 0
@@ -322,8 +298,8 @@ main :: proc ()
                     {
                         window_x_rel := window_x / window_rect.w - 0.5
                         window_y_rel := window_y / window_rect.h - 0.5
-                        zoom_pixel_move_x := window_rect.w / (zoom_factor_target * zoom_factor_target)
-                        zoom_pixel_move_y := window_rect.h / (zoom_factor_target * zoom_factor_target)
+                        zoom_pixel_move_x := window_rect.w / (zoom.factor_target * zoom.factor_target)
+                        zoom_pixel_move_y := window_rect.h / (zoom.factor_target * zoom.factor_target)
 
                         zoom_center_move_x : f32 = 0
                         zoom_center_move_y : f32 = 0
@@ -335,14 +311,14 @@ main :: proc ()
                         {
                             zoom_center_move_y = zoom_pixel_move_y * window_y_rel  
                         }
-                        zoom_center_x_target += zoom_center_move_x
-                        zoom_center_y_target += zoom_center_move_y
-                        zoom_factor_target = min(20, zoom_factor_target * ZOOM_MULTIPLIER)
+                        zoom.center_x_target += zoom_center_move_x
+                        zoom.center_y_target += zoom_center_move_y
+                        zoom.factor_target = min(20, zoom.factor_target * ZOOM_MULTIPLIER)
                     }
                 }
                 if event.wheel.y <= -1
                 {
-                    zoom_factor_target = max(1, zoom_factor_target / ZOOM_MULTIPLIER)
+                    zoom.factor_target = max(1, zoom.factor_target / ZOOM_MULTIPLIER)
                 }
             }
             if event.type == .WINDOW_RESIZED || event.type == .WINDOW_PIXEL_SIZE_CHANGED
@@ -384,8 +360,8 @@ main :: proc ()
 
         if (change_image)
         {
-            zoom_factor_target  = 1
-            zoom_factor_animate = zoom_factor_target
+            zoom.factor_target  = 1
+            zoom.factor_animate = zoom.factor_target
             if images[current_image_idx].texture == nil
             {
                 panic("trying to display non image file")
@@ -395,16 +371,18 @@ main :: proc ()
             }
         }
 
-        window_width, window_height : i32
-        image_width, image_height := f32(current_image_texture.w), f32(current_image_texture.h)
+        window_width :  i32
+        window_height:  i32
+        image_width  := f32(current_image_texture.w) 
+        image_height := f32(current_image_texture.h)
 
         sdl3.GetWindowSize(ctx.window, &window_width, &window_height)
         window_aspect_ratio := f32(window_width) / f32(window_height)
 
-        zoom_factor_animate += (zoom_factor_target - zoom_factor_animate) * ZOOM_ANIMATION_RATE
+        zoom.factor_animate += (zoom.factor_target - zoom.factor_animate) * ZOOM_ANIMATION_RATE
 
-        zoom_rect.w = image_width / zoom_factor_animate
-        zoom_rect.h = image_height / zoom_factor_animate
+        zoom_rect.w = image_width / zoom.factor_animate
+        zoom_rect.h = image_height / zoom.factor_animate
         zoom_aspect_ratio := zoom_rect.w / zoom_rect.h
 
         if zoom_aspect_ratio > window_aspect_ratio
@@ -425,26 +403,25 @@ main :: proc ()
         
         image_ratio   := max(image_ratio_x, image_ratio_y)
 
-        zoom_center_x_target -= drag_x * image_ratio
-        zoom_center_y_target -= drag_y * image_ratio
+        zoom.center_x_target -= drag_x * image_ratio
+        zoom.center_y_target -= drag_y * image_ratio
 
-        zoom_center_x_target = min(zoom_center_x_target, image_width - zoom_rect.w / 2)
-        zoom_center_x_target = max(zoom_center_x_target, zoom_rect.w / 2)
-        zoom_center_y_target = min(zoom_center_y_target, image_height - zoom_rect.h / 2)
-        zoom_center_y_target = max(zoom_center_y_target, zoom_rect.h / 2)
+        zoom.center_x_target = min(zoom.center_x_target, image_width - zoom_rect.w / 2)
+        zoom.center_x_target = max(zoom.center_x_target, zoom_rect.w / 2)
+        zoom.center_y_target = min(zoom.center_y_target, image_height - zoom_rect.h / 2)
+        zoom.center_y_target = max(zoom.center_y_target, zoom_rect.h / 2)
 
-        zoom_center_x_animate += (zoom_center_x_target - zoom_center_x_animate) * MOVE_ANIMATION_RATE
-        zoom_center_y_animate += (zoom_center_y_target - zoom_center_y_animate) * MOVE_ANIMATION_RATE
+        zoom.center_x_animate += (zoom.center_x_target - zoom.center_x_animate) * MOVE_ANIMATION_RATE
+        zoom.center_y_animate += (zoom.center_y_target - zoom.center_y_animate) * MOVE_ANIMATION_RATE
 
         if change_image
         {
-            zoom_center_x_animate = zoom_center_x_target
-            zoom_center_y_animate = zoom_center_y_target
+            zoom.center_x_animate = zoom.center_x_target
+            zoom.center_y_animate = zoom.center_y_target
         }
 
-        zoom_rect.x = zoom_center_x_animate - zoom_rect.w / 2
-        zoom_rect.y = zoom_center_y_animate - zoom_rect.h / 2
-
+        zoom_rect.x = zoom.center_x_animate - zoom_rect.w / 2
+        zoom_rect.y = zoom.center_y_animate - zoom_rect.h / 2
 
         window_rect.w = zoom_rect.w / image_ratio
         window_rect.h = zoom_rect.h / image_ratio
@@ -453,6 +430,65 @@ main :: proc ()
         sdl3.RenderClear(ctx.renderer)
         sdl3.RenderTexture(ctx.renderer, current_image_texture, &zoom_rect, &window_rect)
         sdl3.RenderPresent(ctx.renderer)
+
+        left_idx, right_idx := current_image_idx - 1, current_image_idx + 1
+        if left_idx < 0
+        {
+            left_idx = len(images) - 1 
+        }
+        if right_idx >= len(images)
+        {
+            right_idx = 0
+        }
+
+        for !(images[left_idx].is_image && images[left_idx].loaded)
+        {
+            images[left_idx].texture = load_image_as_texture(images[left_idx].file)
+            images[left_idx].loaded = true
+            if images[left_idx].texture == nil
+            {
+                images[left_idx].is_image = false
+                left_idx -= 1
+            }
+            else
+            {
+                images[left_idx].is_image = true
+            }
+            if left_idx < 0
+            {
+                left_idx = len(images) - 1 
+            }
+        }
+        for !(images[right_idx].is_image && images[right_idx].loaded)
+        {
+            images[right_idx].texture = load_image_as_texture(images[right_idx].file)
+            images[right_idx].loaded = true
+            if images[right_idx].texture == nil
+            {
+                images[right_idx].is_image = false
+                right_idx += 1
+            } else
+            {
+                images[right_idx].is_image = true
+            }
+            if right_idx >= len(images)
+            {
+                right_idx = 0
+            }
+        }
+
+        seconds_elapsed := SDLGetSecondsBetween(last_counter, sdl3.GetPerformanceCounter())
+        for seconds_elapsed < seconds_per_frame
+        {
+            seconds_to_wait := seconds_per_frame - seconds_elapsed
+            sdl3.Delay(u32(seconds_to_wait * 1000 - 1))
+            seconds_elapsed = SDLGetSecondsBetween(last_counter, sdl3.GetPerformanceCounter())
+        }
+        for seconds_elapsed < seconds_per_frame
+        {
+            seconds_elapsed = SDLGetSecondsBetween(last_counter, sdl3.GetPerformanceCounter())
+        }
+        last_counter = sdl3.GetPerformanceCounter()
     }
 
     for image in images
